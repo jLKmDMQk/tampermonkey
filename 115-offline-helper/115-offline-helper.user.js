@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115 离线助手 (115 Offline Helper)
 // @namespace    https://github.com/jLKmDMQk/tampermonkey
-// @version      1.0.0
+// @version      1.0.1
 // @description  自动检测网页或手动粘贴的 magnet/ed2k 链接（支持多行批量），一键推送到 115 网盘离线下载，支持扫码登录、自动删除广告小文件与自动整理视频。
 // @author       jLKmDMQk (ported from gangz1o/115-offline-helper)
 // @license      MIT
@@ -19,7 +19,6 @@
 // @grant        GM_addValueChangeListener
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
-// @grant        GM_notification
 // @connect      115.com
 // @connect      my.115.com
 // @connect      webapi.115.com
@@ -71,6 +70,20 @@
     [CONFIG_KEYS.I18N_LOCALE]: 'zh-CN',
     [CONFIG_KEYS.THEME]: 'auto',
   };
+
+  const MIN_DELETE_SIZE_MB = 1;
+  const MAX_DELETE_SIZE_MB = 2048;
+  const MAX_AUTO_COPY_TEXT_LEN = 512 * 1024;
+
+  function clampDeleteThresholdMB(raw) {
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return DEFAULT_CONFIG[CONFIG_KEYS.DELETE_SIZE_THRESHOLD];
+    return Math.min(Math.max(MIN_DELETE_SIZE_MB, Math.round(num)), MAX_DELETE_SIZE_MB);
+  }
+
+  function isTrustedEvent(e) {
+    return Boolean(e && e.isTrusted === true);
+  }
 
   const configCache = {};
 
@@ -215,6 +228,7 @@
       monitor_retry_net: '网络波动，正在重试处理...',
       monitor_timeout_fallback: '监控超时，正在尝试按保存目录执行一次兜底处理...',
       monitor_timeout: '处理超时，建议稍后在 115 网页手动刷新后重试',
+      monitor_skip_root_safety: '为防止误删或误整理网盘根目录文件，已跳过对根目录(CID=0)的自动清理；请在设置中指定专用离线目录',
       menu_open_panel: '📋 打开面板 / 手动推送',
       menu_qr_login: '📱 115 扫码登录',
       menu_settings: '⚙️ 脚本设置',
@@ -317,6 +331,7 @@
       monitor_retry_net: 'Network hiccup, retrying...',
       monitor_timeout_fallback: 'Monitor timed out, running fallback processing on save directory...',
       monitor_timeout: 'Processing timed out, please refresh 115 web and retry later',
+      monitor_skip_root_safety: 'Skipped auto-cleanup on Root directory (CID=0) for safety; please configure a dedicated offline folder in Settings',
       menu_open_panel: '📋 Open Panel / Manual Push',
       menu_qr_login: '📱 115 QR Login',
       menu_settings: '⚙️ Settings',
@@ -333,7 +348,7 @@
     let text = strings[key] || I18N_STRINGS['zh-CN'][key] || key;
     if (vars) {
       for (const [k, v] of Object.entries(vars)) {
-        text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), String(v));
+        text = text.replace(new RegExp(`\\{${k}\\}`, 'g'), () => String(v));
       }
     }
     return text;
@@ -427,7 +442,9 @@
 
   function is115Host(url) {
     try {
-      const hostname = new URL(url).hostname.toLowerCase();
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'https:') return false;
+      const hostname = parsed.hostname.toLowerCase();
       return hostname === '115.com' || hostname.endsWith('.115.com');
     } catch (e) {
       return false;
@@ -437,6 +454,7 @@
   function extractOfflineLinks(rawText) {
     const text = String(rawText || '');
     if (!text.trim()) return [];
+    if (!/magnet:\?|ed2k:\/\/\|file\|/i.test(text)) return [];
 
     const matches = [];
     const magnetRegex = /magnet:\?(?=[^\s"'<>]*xt=urn:[a-z0-9]+:[a-z0-9]{32,})[^\s"'<>]+/gi;
@@ -953,7 +971,11 @@
   // ========== Post-Push Cleanup & Video Organization ==========
 
   async function cleanSmallFiles(cid, thresholdMB) {
-    const thresholdBytes = thresholdMB * 1024 * 1024;
+    const safeCid = Push115PathUtils.normalizeCid(cid);
+    if (!safeCid || safeCid === '0') return 0;
+
+    const safeThresholdMB = clampDeleteThresholdMB(thresholdMB);
+    const thresholdBytes = safeThresholdMB * 1024 * 1024;
     const allSmallFiles = [];
 
     const scanFolder = async (folderId, depth = 0) => {
@@ -977,7 +999,7 @@
       }
     };
 
-    await scanFolder(cid);
+    await scanFolder(safeCid);
 
     if (allSmallFiles.length > 0) {
       const fileIds = allSmallFiles.map(f => f.fid);
@@ -1078,6 +1100,8 @@
   async function monitorTasksAndOrganize(tasksMetaList, savePathCid) {
     if (!Array.isArray(tasksMetaList) || tasksMetaList.length === 0) return;
 
+    const safeSavePathCid = Push115PathUtils.normalizeCid(savePathCid) || '0';
+
     const entries = tasksMetaList.map(meta => ({
       id: meta?.id || '',
       name: meta?.name || '',
@@ -1095,7 +1119,7 @@
       if (entry.fileCid) return entry.fileCid;
       if (!entry.name) return '';
 
-      const list = await api115.getFileList(savePathCid);
+      const list = await api115.getFileList(safeSavePathCid);
       if (!list?.data || !Array.isArray(list.data)) return '';
 
       const normalize = v => (v || '').toString().trim().toLowerCase();
@@ -1131,7 +1155,7 @@
       for (const [targetCid, currentFolderName] of targetMap.entries()) {
         if (autoDelete) {
           ui.updateStickyToast(stickyToken, 'info', t('monitor_cleaning'));
-          const threshold = Number(getConfig(CONFIG_KEYS.DELETE_SIZE_THRESHOLD) || 100);
+          const threshold = clampDeleteThresholdMB(getConfig(CONFIG_KEYS.DELETE_SIZE_THRESHOLD));
           totalDeleted += await cleanSmallFiles(targetCid, threshold);
         }
         if (autoOrganize) {
@@ -1229,23 +1253,27 @@
     const completedEntries = entries.filter(e => e.done);
     if (completedEntries.length > 0) {
       ui.updateStickyToast(stickyToken, 'info', t('monitor_processing'));
-      const usableSaveCid = await ensureUsableCid(savePathCid);
+      const usableSaveCid = safeSavePathCid !== '0' ? await ensureUsableCid(safeSavePathCid) : '';
       const targetMap = new Map();
 
       for (const entry of completedEntries) {
         const taskFolderCid = await ensureUsableCid(entry.fileCid || (await resolveTaskFolderCid(entry)));
-        if (taskFolderCid) {
+        if (taskFolderCid && taskFolderCid !== '0') {
           if (!targetMap.has(taskFolderCid)) {
             targetMap.set(taskFolderCid, entry.name || '');
           }
-        } else if (usableSaveCid && !targetMap.has(usableSaveCid)) {
+        } else if (usableSaveCid && usableSaveCid !== '0' && !targetMap.has(usableSaveCid)) {
           targetMap.set(usableSaveCid, '');
         }
       }
 
       if (targetMap.size === 0) {
         ui.hideStickyToast(stickyToken);
-        ui.showToast('error', t('monitor_no_dir'), 7000);
+        if (safeSavePathCid === '0') {
+          ui.showToast('warning', t('monitor_skip_root_safety'), 7000);
+        } else {
+          ui.showToast('error', t('monitor_no_dir'), 7000);
+        }
         return;
       }
 
@@ -1254,10 +1282,16 @@
     }
 
     // Timeout fallback
+    if (safeSavePathCid === '0') {
+      ui.hideStickyToast(stickyToken);
+      ui.showToast('warning', t('monitor_skip_root_safety'), 7000);
+      return;
+    }
+
     try {
       ui.updateStickyToast(stickyToken, 'warning', t('monitor_timeout_fallback'));
-      const fallbackCid = await ensureUsableCid(savePathCid);
-      if (fallbackCid) {
+      const fallbackCid = await ensureUsableCid(safeSavePathCid);
+      if (fallbackCid && fallbackCid !== '0') {
         await processTargetMap(new Map([[fallbackCid, '']]));
         return;
       }
@@ -1925,13 +1959,18 @@
     if (shadowRoot && shadowHost && shadowHost.isConnected) {
       return shadowRoot;
     }
-    const existing = document.getElementById('push115-shadow-host');
-    if (existing) existing.remove();
+
+    // Reset overlay/widget references if recreating after host removal
+    stickyToastEl = null;
+    normalToastEl = null;
+    mainPanelOverlay = null;
+    confirmModalOverlay = null;
+    qrModalOverlay = null;
+    floatingBtnEl = null;
 
     shadowHost = document.createElement('div');
-    shadowHost.id = 'push115-shadow-host';
     shadowHost.style.cssText = 'all: initial; position: static;';
-    shadowRoot = shadowHost.attachShadow({ mode: 'open' });
+    shadowRoot = shadowHost.attachShadow({ mode: 'closed' });
 
     const styleEl = document.createElement('style');
     styleEl.textContent = SHADOW_CSS;
@@ -2092,7 +2131,7 @@
       let startBottom = 24;
 
       btn.addEventListener('pointerdown', e => {
-        if (e.button !== 0) return;
+        if (!isTrustedEvent(e) || e.button !== 0) return;
         dragging = true;
         moved = false;
         startY = e.clientY;
@@ -2105,7 +2144,7 @@
       });
 
       btn.addEventListener('pointermove', e => {
-        if (!dragging) return;
+        if (!isTrustedEvent(e) || !dragging) return;
         const deltaY = startY - e.clientY;
         if (Math.abs(deltaY) > 5) moved = true;
         if (moved) {
@@ -2113,8 +2152,8 @@
         }
       });
 
-      const finishDrag = () => {
-        if (!dragging) return;
+      const finishDrag = e => {
+        if (!isTrustedEvent(e) || !dragging) return;
         dragging = false;
         if (moved) {
           setConfig(CONFIG_KEYS.FLOATING_BTN_BOTTOM, clampBottom(parseFloat(btn.style.bottom)));
@@ -2227,6 +2266,7 @@
     populateSaveDirSelect(saveDirSelect, getConfig(CONFIG_KEYS.SAVE_PATH_CID));
 
     saveDirSelect.addEventListener('change', e => {
+      if (!isTrustedEvent(e)) return;
       const cid = Push115PathUtils.normalizeCid(e.target.value) || '0';
       const found = Push115PathUtils.findPathByCid(getConfig(CONFIG_KEYS.SAVE_PATH_LIST) || '', cid);
       setConfig(CONFIG_KEYS.SAVE_PATH_CID, cid);
@@ -2243,8 +2283,9 @@
       type: 'number',
       id: 'push115-delete-size',
       className: 'push115-input',
-      min: 1,
-      value: String(getConfig(CONFIG_KEYS.DELETE_SIZE_THRESHOLD) || 100),
+      min: MIN_DELETE_SIZE_MB,
+      max: MAX_DELETE_SIZE_MB,
+      value: String(clampDeleteThresholdMB(getConfig(CONFIG_KEYS.DELETE_SIZE_THRESHOLD))),
     });
     const deleteSizeSection = el(
       'div',
@@ -2263,11 +2304,13 @@
     );
 
     autoDeleteCheckbox.addEventListener('change', e => {
+      if (!isTrustedEvent(e)) return;
       setConfig(CONFIG_KEYS.AUTO_DELETE_SMALL, e.target.checked);
       deleteSizeSection.style.display = e.target.checked ? 'block' : 'none';
     });
     deleteSizeInput.addEventListener('change', e => {
-      const num = Math.max(1, Number(e.target.value) || 100);
+      if (!isTrustedEvent(e)) return;
+      const num = clampDeleteThresholdMB(e.target.value);
       e.target.value = String(num);
       setConfig(CONFIG_KEYS.DELETE_SIZE_THRESHOLD, num);
     });
@@ -2279,6 +2322,7 @@
       checked: Boolean(getConfig(CONFIG_KEYS.AUTO_ORGANIZE)),
     });
     autoOrganizeCheckbox.addEventListener('change', e => {
+      if (!isTrustedEvent(e)) return;
       setConfig(CONFIG_KEYS.AUTO_ORGANIZE, e.target.checked);
     });
 
@@ -2305,7 +2349,8 @@
       textContent: t('clear_cookie_btn'),
     });
 
-    manualPushBtn.addEventListener('click', async () => {
+    manualPushBtn.addEventListener('click', async e => {
+      if (!isTrustedEvent(e)) return;
       const raw = manualTextarea.value;
       if (!raw.trim()) {
         showPanelStatus('error', t('manual_push_empty'));
@@ -2364,14 +2409,15 @@
       }
     });
 
-    checkLoginBtn.addEventListener('click', async () => {
+    checkLoginBtn.addEventListener('click', async e => {
+      if (!isTrustedEvent(e)) return;
       checkLoginBtn.disabled = true;
       const span = checkLoginBtn.querySelector('span');
       if (span) span.textContent = t('processing');
       try {
         const ok = await api115.checkLogin();
         showPanelStatus(ok ? 'success' : 'error', ok ? t('login_success') : t('login_fail'));
-      } catch (e) {
+      } catch (err) {
         showPanelStatus('error', t('login_fail'));
       } finally {
         checkLoginBtn.disabled = false;
@@ -2379,11 +2425,13 @@
       }
     });
 
-    qrLoginBtn.addEventListener('click', () => {
+    qrLoginBtn.addEventListener('click', e => {
+      if (!isTrustedEvent(e)) return;
       openQrLoginModal();
     });
 
-    clearCookieBtn.addEventListener('click', () => {
+    clearCookieBtn.addEventListener('click', e => {
+      if (!isTrustedEvent(e)) return;
       setConfig(CONFIG_KEYS.COOKIE, '');
       authBadge.textContent = formatAuthBadgeText();
       clearCookieBtn.style.display = 'none';
@@ -2438,6 +2486,7 @@
     ]);
     langSelect.value = getConfig(CONFIG_KEYS.I18N_LOCALE) || 'zh-CN';
     langSelect.addEventListener('change', e => {
+      if (!isTrustedEvent(e)) return;
       setConfig(CONFIG_KEYS.I18N_LOCALE, e.target.value);
       registerMenuCommands();
       ui.renderFloatingButton();
@@ -2451,6 +2500,7 @@
     ]);
     themeSelect.value = getConfig(CONFIG_KEYS.THEME) || 'auto';
     themeSelect.addEventListener('change', e => {
+      if (!isTrustedEvent(e)) return;
       setConfig(CONFIG_KEYS.THEME, e.target.value);
       applyTheme();
     });
@@ -2466,8 +2516,14 @@
       setConfig(CONFIG_KEYS.SAVE_PATH_LIST, value);
       populateSaveDirSelect(saveDirSelect, getConfig(CONFIG_KEYS.SAVE_PATH_CID));
     };
-    saveDirsTextarea.addEventListener('input', e => handleDirsUpdate(e.target.value));
-    saveDirsTextarea.addEventListener('change', e => handleDirsUpdate(e.target.value));
+    saveDirsTextarea.addEventListener('input', e => {
+      if (!isTrustedEvent(e)) return;
+      handleDirsUpdate(e.target.value);
+    });
+    saveDirsTextarea.addEventListener('change', e => {
+      if (!isTrustedEvent(e)) return;
+      handleDirsUpdate(e.target.value);
+    });
 
     const autoDetectCheckbox = el('input', {
       type: 'checkbox',
@@ -2476,6 +2532,7 @@
       checked: Boolean(getConfig(CONFIG_KEYS.AUTO_DETECT)),
     });
     autoDetectCheckbox.addEventListener('change', e => {
+      if (!isTrustedEvent(e)) return;
       setConfig(CONFIG_KEYS.AUTO_DETECT, e.target.checked);
       registerMenuCommands();
     });
@@ -2487,6 +2544,7 @@
       checked: Boolean(getConfig(CONFIG_KEYS.SHOW_FLOATING_BTN)),
     });
     floatingBtnCheckbox.addEventListener('change', e => {
+      if (!isTrustedEvent(e)) return;
       setConfig(CONFIG_KEYS.SHOW_FLOATING_BTN, e.target.checked);
       ui.renderFloatingButton();
     });
@@ -2576,11 +2634,16 @@
       }
     }
 
+    const pngBlob = typeof Blob !== 'undefined' && blob instanceof Blob ? new Blob([blob], { type: 'image/png' }) : null;
+    if (!pngBlob) {
+      throw new Error('Failed to decode QR image');
+    }
+
     const dataUrl = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || ''));
       reader.onerror = () => reject(new Error('Failed to decode QR image'));
-      reader.readAsDataURL(blob);
+      reader.readAsDataURL(pngBlob);
     });
     wrapper.appendChild(el('img', { src: dataUrl, alt: '115 QR Code' }));
   }
@@ -2641,7 +2704,8 @@
       tipEl.textContent = t(`qr_tip_${appSelect.value}`);
     });
 
-    startBtn.addEventListener('click', async () => {
+    startBtn.addEventListener('click', async e => {
+      if (!isTrustedEvent(e)) return;
       const selectedApp = appSelect.value;
       tipEl.textContent = t(`qr_tip_${selectedApp}`);
       selectArea.style.display = 'none';
@@ -2840,7 +2904,8 @@
       textContent: t('modal_confirm'),
     });
 
-    confirmBtn.addEventListener('click', async () => {
+    confirmBtn.addEventListener('click', async e => {
+      if (!isTrustedEvent(e)) return;
       confirmBtn.disabled = true;
       confirmBtn.textContent = t('pushing');
       const savePathCid = Push115PathUtils.normalizeCid(dirSelect.value) || currentCid || '0';
@@ -2996,7 +3061,7 @@
         if (cb) cb.checked = enabled;
         if (section) section.style.display = enabled ? 'block' : 'none';
         if (sizeInput && shadowRoot?.activeElement !== sizeInput) {
-          sizeInput.value = String(getConfig(CONFIG_KEYS.DELETE_SIZE_THRESHOLD) || 100);
+          sizeInput.value = String(clampDeleteThresholdMB(getConfig(CONFIG_KEYS.DELETE_SIZE_THRESHOLD)));
         }
       }
     } else if (key === CONFIG_KEYS.AUTO_ORGANIZE) {
@@ -3041,6 +3106,7 @@
     }
 
     document.addEventListener('click', e => {
+      if (!isTrustedEvent(e)) return;
       if (!getConfig(CONFIG_KEYS.AUTO_DETECT)) return;
       if (isFromOurUi(e)) return;
 
@@ -3049,27 +3115,31 @@
       if (!link) return;
 
       const href = link.href || link.getAttribute('href') || '';
-      if (href.startsWith('magnet:')) {
-        e.preventDefault();
-        openConfirmModal([{ url: href, type: 'Magnet' }]);
-      } else if (href.startsWith('ed2k://')) {
-        e.preventDefault();
-        openConfirmModal([{ url: href, type: 'ED2K' }]);
+      if (href.startsWith('magnet:') || href.startsWith('ed2k://')) {
+        const links = extractOfflineLinks(href);
+        if (links.length > 0) {
+          e.preventDefault();
+          openConfirmModal(links);
+        }
       }
     });
 
     document.addEventListener('copy', e => {
+      if (!isTrustedEvent(e)) return;
       if (!getConfig(CONFIG_KEYS.AUTO_DETECT)) return;
       if (isFromOurUi(e)) return;
 
-      const links = extractOfflineLinks(getSelectedText());
+      const selected = getSelectedText();
+      if (!selected || selected.length > MAX_AUTO_COPY_TEXT_LEN) return;
+
+      const links = extractOfflineLinks(selected);
       if (links.length > 0) {
         openConfirmModal(links);
       }
     });
 
     document.addEventListener('keydown', e => {
-      if (e.key !== 'Escape') return;
+      if (!isTrustedEvent(e) || e.key !== 'Escape') return;
       if (qrModalOverlay) {
         closeQrLoginModal();
       } else if (confirmModalOverlay) {
