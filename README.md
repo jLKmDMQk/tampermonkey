@@ -1,5 +1,7 @@
 # Tampermonkey Scripts
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
+
 个人维护的 Tampermonkey（油猴）用户脚本仓库。
 
 ## 脚本列表
@@ -10,4 +12,4 @@
 
 ## License
 
-[MIT License](./LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)

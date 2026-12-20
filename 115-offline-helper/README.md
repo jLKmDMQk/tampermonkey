@@ -76,4 +76,4 @@
 ## 🙏 致谢与许可
 
 - 原项目：[gangz1o/115-offline-helper](https://github.com/gangz1o/115-offline-helper)（MIT License）
-- 本脚本基于 [MIT License](../LICENSE) 开源，供个人维护与学习使用。
+- 本脚本基于 [MIT + NO CLAUDE License (MITNC-1.0)](../LICENSE) 发布，供个人维护与学习使用。

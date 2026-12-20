@@ -4,7 +4,7 @@
 // @version      1.0.1
 // @description  自动检测网页或手动粘贴的 magnet/ed2k 链接（支持多行批量），一键推送到 115 网盘离线下载，支持扫码登录、自动删除广告小文件与自动整理视频。
 // @author       jLKmDMQk (ported from gangz1o/115-offline-helper)
-// @license      MIT
+// @license      LicenseRef-MITNC-1.0
 // @homepageURL  https://github.com/jLKmDMQk/tampermonkey
 // @supportURL   https://github.com/jLKmDMQk/tampermonkey/issues
 // @downloadURL  https://raw.githubusercontent.com/jLKmDMQk/tampermonkey/main/115-offline-helper/115-offline-helper.user.js
